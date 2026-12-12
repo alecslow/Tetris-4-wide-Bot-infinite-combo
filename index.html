@@ -1,0 +1,418 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>4-Wide Infinite Combo Bot</title>
+<style>
+body{margin:0;background:#17202e;color:#e8eef7;font:16px "Segoe UI",sans-serif;text-align:center}
+h1{margin:16px 0 4px;font-size:26px}
+canvas{display:block;margin:10px auto;max-height:80vh}
+</style>
+</head>
+<body>
+<h1>4-Wide Infinite Combo Bot</h1>
+<p>Bot speed: <input id="speed" type="range" min="-0.30103" max="1.7" step="0.05" value="0.7" style="width:200px">
+<b id="ppsLabel"></b></p>
+<p><button id="drop"></button> <button id="pause">Pause (Space)</button> <button id="prev" disabled>Previous move (←)</button> <button id="step" disabled>Next move (→)</button></p>
+<canvas id="c" width="340" height="600"></canvas>
+<script>
+const ctx = document.getElementById("c").getContext("2d"), S = 30, H = 20;
+const P = {
+  I:[4,[[0,1],[1,1],[2,1],[3,1]],"#00c8dc"], O:[2,[[0,0],[1,0],[0,1],[1,1]],"#e6c800"],
+  T:[3,[[1,0],[0,1],[1,1],[2,1]],"#aa3cc8"], S:[3,[[1,0],[2,0],[0,1],[1,1]],"#3cc83c"],
+  Z:[3,[[0,0],[1,0],[1,1],[2,1]],"#dc3232"], J:[3,[[0,0],[0,1],[1,1],[2,1]],"#325adc"],
+  L:[3,[[2,0],[0,1],[1,1],[2,1]],"#f08c00"]
+};
+const FPS_MS = 1000 / 30; // drawing capped at 30 FPS
+let lastDraw = 0;
+let SOFT_MS = 10; // time per soft-drop cell in ms (0 = instant drop), set by the Drop mode button
+let CPU_MS = 200; // time per piece in ms, set by the slider
+let lastTick = 0, paused = false, prog = 0;
+let solo = true, cpuBest = 0, cpu, inc, result, isCpu = false;
+let msg = "", timer, board, queue, hold, cur, combo, over, best = 0;
+
+// SRS wall kicks (y pointing up)
+function kicks(n, a, b) {
+  if ((b - a + 4) % 4 === 2) return [[0,0],[0,1]];
+  const t = {};
+  if (n === "I") {
+    t["01"] = t["32"] = [[0,0],[-2,0],[1,0],[-2,-1],[1,2]];
+    t["12"] = t["03"] = [[0,0],[-1,0],[2,0],[-1,2],[2,-1]];
+  } else {
+    t["01"] = t["21"] = [[0,0],[-1,0],[-1,1],[0,-2],[-1,-2]];
+    t["23"] = t["03"] = [[0,0],[1,0],[1,1],[0,-2],[1,-2]];
+  }
+  return t["" + a + b] || t["" + b + a].map(k => [-k[0], -k[1]]);
+}
+function cells(n, r, x, y) {
+  return P[n][1].map(c => {
+    let cx = c[0], cy = c[1];
+    for (let i = 0; i < r; i++) [cx, cy] = [P[n][0] - 1 - cy, cx];
+    return [x + cx, y + cy];
+  });
+}
+const fits = (r, x, y) => cells(cur.n, r, x, y).every(
+  ([a, b]) => a >= 0 && a < 4 && b < H && (b < 0 || !board[b][a]));
+function spawn(n) {
+  while (queue.length < 28) { // the bot reads 4 bags ahead
+    const bag = Object.keys(P);
+    while (bag.length) queue.push(bag.splice(Math.random() * bag.length | 0, 1)[0]);
+  }
+  n = n || queue.shift();
+  cur = {n, r: 0, x: n === "O" ? 1 : 0, y: 0, held: false};
+  over = !fits(0, cur.x, 0);
+}
+function fresh() {
+  board = Array.from({length: H}, () => Array(4).fill(null));
+  board[H - 1] = ["#888", "#888", "#888", null];
+  queue = []; hold = null; combo = 0;
+  spawn();
+}
+const getState = () => ({board, queue, hold, cur, combo, over});
+const setState = s => ({board, queue, hold, cur, combo, over} = s);
+function reset() {
+  inc = {me: 0, cpu: 0}; result = ""; msg = "";
+  fresh();
+  const plan = think();
+  cpu = getState(); cpu.plan = plan;
+  fresh();
+}
+// Cancel incoming garbage first, send the rest, or take it if no line was cleared
+function garbage(cleared, spin) {
+  const who = isCpu ? "cpu" : "me", foe = isCpu ? "me" : "cpu";
+  if (cleared) {
+    if (solo) return false;
+    const c = combo - 1;
+    const base = spin.startsWith("T-spin") && !spin.includes("mini") ? 2 * cleared : [0, 0, 1, 2, 4][cleared];
+    let n = Math.floor(base ? base * (1 + 0.25 * c) : c > 1 ? Math.log(1 + 1.25 * c) : 0);
+    const cancel = Math.min(n, inc[who]);
+    inc[who] -= cancel;
+    inc[foe] += n - cancel;
+    return false;
+  }
+  const n = Math.min(inc[who], 8);
+  inc[who] -= n;
+  const hole = Math.random() * 4 | 0;
+  let dead = false;
+  for (let i = 0; i < n; i++) {
+    if (board.shift().some(Boolean)) dead = true;
+    board.push([0, 1, 2, 3].map(x => x === hole ? null : "#667"));
+  }
+  return dead;
+}
+// Fallback: every straight-drop placement of a piece on a board
+function options(n, bd) {
+  const saved = [board, cur], list = [];
+  board = bd; cur = {n};
+  for (let r = 0; r < 4; r++) for (let x = -2; x < 4; x++) {
+    if (!fits(r, x, 0)) continue;
+    let y = 0;
+    while (fits(r, x, y + 1)) y++;
+    const after = bd.map(row => row.slice());
+    cells(n, r, x, y).forEach(([a, b]) => { if (b >= 0) after[b][a] = "#000"; });
+    const rows = after.filter(row => !row.every(Boolean));
+    const cleared = H - rows.length;
+    while (rows.length < H) rows.unshift(Array(4).fill(null));
+    list.push({r, x, y, rows, cleared});
+  }
+  [board, cur] = saved;
+  return list;
+}
+function rate(o, next) {
+  let holes = 0, height = 0;
+  for (let x = 0; x < 4; x++) {
+    let top = false;
+    for (let y = 0; y < H; y++) {
+      if (o.rows[y][x]) { top = true; height = Math.max(height, H - y); }
+      else if (top) holes++;
+    }
+  }
+  const follow = options(next, o.rows).some(q => q.cleared) ? 60 : 0;
+  return o.cleared * 100 - holes * 40 - height * 5 + follow;
+}
+// Super bot: every reachable position (slides and spins included)
+const memo = new Map();
+const keyOf = bd => bd.map(r => r.reduce((k, c, i) => k + (c ? 1 << i : 0), 0)).join();
+function moves4w(n, bd) {
+  const id = n + keyOf(bd);
+  if (memo.has(id)) return memo.get(id);
+  const saved = [board, cur], seen = new Set(), found = new Map();
+  board = bd; cur = {n};
+  const todo = [{r: 0, x: n === "O" ? 1 : 0, y: 0, prev: null}];
+  for (let q = 0; q < todo.length; q++) {
+    const node = todo[q], {r, x, y} = node;
+    if (seen.has(r + "," + x + "," + y) || !fits(r, x, y)) continue;
+    seen.add(r + "," + x + "," + y);
+    if (n !== "O") for (const d of [1, 3, 2]) {
+      const nr = (r + d) % 4;
+      const k = kicks(n, r, nr).find(([dx, dy]) => fits(nr, x + dx, y - dy));
+      if (k) todo.push({r: nr, x: x + k[0], y: y - k[1], prev: node});
+    }
+    todo.push({r, x: x - 1, y, prev: node}, {r, x: x + 1, y, prev: node}, {r, x, y: y + 1, prev: node});
+    const cs = cells(n, r, x, y);
+    if (fits(r, x, y + 1) || cs.some(c => c[1] < 0)) continue;
+    const after = bd.map(row => row.slice());
+    cs.forEach(([a, b]) => after[b][a] = "#8a9bb5");
+    const rows = after.filter(row => !row.every(Boolean));
+    if (rows.length === H) continue; // no line cleared: the combo would break
+    while (rows.length < H) rows.unshift(Array(4).fill(null));
+    if (!found.has(keyOf(rows))) found.set(keyOf(rows), {r, x, y, rows, node});
+  }
+  [board, cur] = saved;
+  const list = [...found.values()];
+  if (memo.size > 5000) memo.clear();
+  memo.set(id, list);
+  return list;
+}
+// Explore the whole known queue and keep the first move that survives the longest
+function bestMove() {
+  const seq = [cur.n, ...queue];
+  let states = [{rows: board, hold, i: 0, first: null}], last = [];
+  while (states.length) {
+    const next = new Map();
+    for (const s of states) {
+      if (s.i >= seq.length) continue;
+      for (const useHold of [false, true]) {
+        const piece = useHold ? s.hold || seq[s.i + 1] : seq[s.i];
+        if (!piece) continue;
+        const kept = useHold ? seq[s.i] : s.hold;
+        const i = s.i + (useHold && !s.hold ? 2 : 1);
+        for (const m of moves4w(piece, s.rows)) {
+          const first = s.first || {r: m.r, x: m.x, y: m.y, useHold, node: m.node};
+          next.set(keyOf(m.rows) + kept + i + [first.r, first.x, first.y, first.useHold], {rows: m.rows, hold: kept, i, first});
+        }
+      }
+    }
+    last = states;
+    states = [...next.values()];
+  }
+  const count = new Map();
+  last.forEach(s => s.first && count.set(s.first, (count.get(s.first) || 0) + 1));
+  const top = [...count].sort((a, b) => b[1] - a[1])[0];
+  return top ? top[0] : null;
+}
+function think() {
+  let pick = bestMove();
+  if (!pick) for (const useHold of [false, true]) {
+    const n = useHold ? hold || queue[0] : cur.n;
+    const next = useHold && !hold ? queue[1] : queue[0];
+    for (const o of options(n, board)) {
+      const score = rate(o, next);
+      if (!pick || score > pick.score) pick = {r: o.r, x: o.x, y: o.y, useHold, score};
+    }
+  }
+  if (pick) {
+    pick.n = pick.useHold ? hold || queue[0] : cur.n;
+    pick.path = [];
+    for (let q = pick.node; q; q = q.prev) pick.path.unshift([q.r, q.x, q.y]);
+    if (!pick.node) pick.path = [[pick.r, pick.x, pick.y]]; // fallback without a path
+  }
+  return pick;
+}
+// History of the bot's states, so a paused game can step backwards
+const history = [];
+const snapshot = () => ({
+  cpu: {...cpu, board: cpu.board.map(r => r.slice()), queue: cpu.queue.slice(), cur: {...cpu.cur}},
+  best: cpuBest, result
+});
+function cpuTurn() {
+  if (result || (over && !solo)) return;
+  history.push(snapshot());
+  if (history.length > 1000) history.shift();
+  const mine = getState();
+  setState(cpu); isCpu = true;
+  const pick = cpu.plan;
+  if (pick) {
+    if (pick.useHold) swap();
+    cur.r = pick.r; cur.x = pick.x; cur.y = pick.y; cur.spin = null;
+  }
+  drop();
+  const plan = result ? null : think();
+  cpu = getState(); cpu.plan = plan; setState(mine); isCpu = false;
+  if (result) over = true;
+}
+function frame(now) {
+  if (!paused) {
+    let n = 0;
+    while (now - lastTick >= CPU_MS && n++ < 8) { cpuTurn(); lastTick += CPU_MS; }
+    if (now - lastTick >= CPU_MS) lastTick = now;
+    prog = Math.min(1, (now - lastTick) / CPU_MS);
+  }
+  // drawing is capped at 30 FPS, the bot logic is not
+  prevBtn.disabled = !paused || !history.length;
+  if (now - lastDraw >= FPS_MS - 2) { draw(); lastDraw = now; }
+  requestAnimationFrame(frame);
+}
+function move(dx, dy) {
+  if (!fits(cur.r, cur.x + dx, cur.y + dy)) return false;
+  cur.x += dx; cur.y += dy;
+  cur.spin = null;
+  return true;
+}
+function rotate(d) {
+  if (cur.n === "O") return;
+  const r = (cur.r + d) % 4;
+  for (const [dx, dy] of kicks(cur.n, cur.r, r)) {
+    if (fits(r, cur.x + dx, cur.y - dy)) {
+      cur.r = r; cur.x += dx; cur.y -= dy;
+      cur.spin = {far: Math.abs(dx) === 1 && Math.abs(dy) === 2};
+      return;
+    }
+  }
+}
+function swap() {
+  if (cur.held) return;
+  const old = hold;
+  hold = cur.n;
+  spawn(old);
+  cur.held = true;
+}
+// T: 3-corner rule. Other pieces: stuck in all 4 directions.
+function spinName() {
+  if (!cur.spin) return "";
+  const {r, x, y} = cur;
+  const stuck = !fits(r, x - 1, y) && !fits(r, x + 1, y) && !fits(r, x, y - 1) && !fits(r, x, y + 1);
+  if (cur.n === "T") {
+    const c = [[0,0],[2,0],[2,2],[0,2]].map(([a, b]) => {
+      const px = x + a, py = y + b;
+      return px < 0 || px > 3 || py >= H || (py >= 0 && !!board[py][px]);
+    });
+    if (c.filter(Boolean).length >= 3)
+      return (c[r] && c[(r + 1) % 4]) || cur.spin.far ? "T-spin" : "T-spin mini";
+  }
+  return stuck ? cur.n + "-spin mini" : "";
+}
+function drop() {
+  while (move(0, 1));
+  const spin = spinName();
+  let lost = false;
+  for (const [a, b] of cells(cur.n, cur.r, cur.x, cur.y)) {
+    if (b < 0) lost = true; else board[b][a] = P[cur.n][2];
+  }
+  board = board.filter(row => !row.every(Boolean));
+  const cleared = H - board.length;
+  while (board.length < H) board.unshift(Array(4).fill(null));
+  combo = cleared ? combo + 1 : 0;
+  if (isCpu) cpuBest = Math.max(cpuBest, combo); else best = Math.max(best, combo);
+  if (spin && !isCpu) {
+    msg = spin + ["", " single", " double", " triple", " quad"][cleared];
+    clearTimeout(timer);
+    timer = setTimeout(() => { msg = ""; draw(); }, 2000);
+  }
+  if (garbage(cleared, spin)) lost = true;
+  spawn();
+  over = over || lost;
+  if (over) result = isCpu ? "You win!" : "You lose!";
+}
+function softDrop() {
+  const y = cur.y;
+  while (move(0, 1));
+  return cur.y !== y;
+}
+function block(x, y, color, size) {
+  ctx.fillStyle = color;
+  ctx.fillRect(x, y, size - 1, size - 1);
+}
+// Position along the path: falling follows the soft-drop speed, the rest shares the remaining time
+function pathPos(path, t) {
+  const n = path.length - 1;
+  if (n < 1) return [0, 0];
+  const vert = path.slice(1).map((p, i) => p[0] === path[i][0] && p[1] === path[i][1] && p[2] > path[i][2]);
+  const T = 0.9 * CPU_MS, nv = vert.filter(Boolean).length, nh = n - nv;
+  let vd = SOFT_MS;
+  if (nv * vd > T) vd = T / nv; // fall too slow for the bot speed: sped up to finish in time
+  const hd = nh ? (T - nv * vd) / nh : 0;
+  let acc = 0;
+  for (let i = 0; i < n; i++) {
+    const d = vert[i] ? vd : hd;
+    if (t < acc + d) return [i, path[i + 1][0] === path[i][0] ? (t - acc) / d : 0];
+    acc += d;
+  }
+  return [n, 0];
+}
+function draw() {
+  ctx.setTransform(1, 0, 0, 1, -332, 0);
+  ctx.clearRect(332, 0, 340, 600);
+  ctx.strokeStyle = "#667";
+  ctx.strokeRect(440.5, 0.5, 4 * S, H * S - 1);
+  cpu.board.forEach((row, y) => row.forEach((c, x) => c && block(440 + x * S, y * S, c, S)));
+  const g = cpu.plan;
+  if (g && !result) {
+    ctx.strokeStyle = P[g.n][2];
+    cells(g.n, g.r, g.x, g.y).forEach(([a, b]) => ctx.strokeRect(442 + a * S, b * S + 2, S - 5, S - 5));
+    // the piece follows the real path: rotations, slides and soft drop cell by cell
+    const [i, k] = pathPos(g.path, Math.min(prog, 0.9) * CPU_MS);
+    const [pr, px, py] = g.path[i], nx = g.path[Math.min(i + 1, g.path.length - 1)];
+    cells(g.n, pr, 0, 0).forEach(([a, b]) =>
+      block(440 + (px + (nx[1] - px) * k + a) * S, (py + (nx[2] - py) * k + b) * S, P[g.n][2], S));
+  }
+  const show = (n, x, y) => cells(n, 0, 0, 0).forEach(([a, b]) => block(x + a * 16, y + b * 16, P[n][2], 16));
+  // when the bot swaps with hold, the boxes update right away, not at the end of the move
+  const swapping = g && !result && g.useHold;
+  const shownHold = swapping ? cpu.cur.n : cpu.hold;
+  const shownQueue = swapping && !cpu.hold ? cpu.queue.slice(1) : cpu.queue;
+  if (shownHold) show(shownHold, 340, 108);
+  shownQueue.slice(0, 7).forEach((n, i) => show(n, 575, 40 + i * 45));
+  ctx.fillStyle = "#e8eef7";
+  ctx.font = "18px Segoe UI, sans-serif";
+  ctx.fillText("Hold", 340, 95);
+  ctx.fillText("Combo: " + cpu.combo, 332, 190);
+  ctx.fillText("Best: " + cpuBest, 332, 220);
+  ctx.fillText("Next pieces", 575, 24);
+  if (result) ctx.fillText("Stuck: press R", 332, 260);
+}
+const pauseBtn = document.getElementById("pause"), stepBtn = document.getElementById("step"),
+  prevBtn = document.getElementById("prev");
+function togglePause() {
+  paused = !paused;
+  if (!paused) lastTick = performance.now() - prog * CPU_MS;
+  pauseBtn.textContent = paused ? "Resume (Space)" : "Pause (Space)";
+  stepBtn.disabled = !paused;
+}
+function stepOnce() {
+  if (!paused) return;
+  cpuTurn();
+  prog = 0;
+}
+function prevMove() {
+  if (!paused || !history.length) return;
+  const s = history.pop();
+  cpu = s.cpu; cpuBest = s.best; result = s.result;
+  prog = 0;
+}
+function restart() {
+  history.length = 0;
+  cpuBest = 0; reset(); over = true; prog = 0; lastTick = performance.now();
+}
+const speedSlider = document.getElementById("speed");
+function setSpeed() {
+  const pps = Math.pow(10, speedSlider.value);
+  CPU_MS = 1000 / pps;
+  document.getElementById("ppsLabel").textContent = pps.toFixed(1) + " PPS";
+}
+const dropBtn = document.getElementById("drop");
+function setDrop(instant) {
+  SOFT_MS = instant ? 0 : 10; // soft drop = 100 cells/s
+  dropBtn.textContent = instant ? "Soft drop" : "Instant drop"; // the button shows the mode it switches to
+}
+speedSlider.oninput = setSpeed;
+dropBtn.onclick = () => { setDrop(SOFT_MS !== 0); dropBtn.blur(); };
+// after adjusting a slider, give the keyboard back to the game (Space, arrow)
+document.querySelectorAll("input[type=range]").forEach(r => r.addEventListener("change", () => r.blur()));
+pauseBtn.onclick = () => { togglePause(); pauseBtn.blur(); };
+prevBtn.onclick = () => { prevMove(); prevBtn.blur(); };
+stepBtn.onclick = () => { stepOnce(); stepBtn.blur(); };
+addEventListener("keydown", e => {
+  const k = e.key.toLowerCase();
+  if (k === "r") restart();
+  else if (k === " ") { e.preventDefault(); togglePause(); }
+  else if (k === "arrowright") { e.preventDefault(); stepOnce(); }
+  else if (k === "arrowleft") { e.preventDefault(); prevMove(); }
+});
+setSpeed();
+setDrop(false);
+restart();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
